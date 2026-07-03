@@ -57,6 +57,7 @@ http://192.168.0.23/devtools
   "bridge_url": "http://电脑ip:8788",
   "character": "bufo",
   "use_gif": true,
+  "background_rgba": "rgba(0,0,0,1)",
   "sleep_enabled": true,
   "sleep_while_running": true,
   "sleep_after_seconds": 180,

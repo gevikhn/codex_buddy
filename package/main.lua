@@ -16,6 +16,7 @@ CODEX_BUDDY_APP = {
   NAV_LOCK_MS = 1600,
   USE_GIF = true,
   CHARACTER = "bufo",
+  BACKGROUND_RGBA = "rgba(0,0,0,1)",
   SLEEP_ENABLED = true,
   SLEEP_WHILE_RUNNING = true,
   SLEEP_AFTER_SECONDS = 180,
@@ -50,6 +51,36 @@ local C = {
   violet = 0xAFA4FF,
 }
 
+local DARK_TEXT_PALETTE = {
+  panel = 0x0B1117,
+  panel2 = 0x101923,
+  line = 0x1E252C,
+  text = 0xF5F8FB,
+  sub = 0xA8B6C7,
+  dim = 0x677789,
+  cyan = 0x59D6FF,
+  green = 0x54E391,
+  yellow = 0xF6C85F,
+  red = 0xFF6B5F,
+  pink = 0xFF86C8,
+  violet = 0xAFA4FF,
+}
+
+local LIGHT_TEXT_PALETTE = {
+  panel = 0xEEF3F7,
+  panel2 = 0xE5EDF4,
+  line = 0x526273,
+  text = 0x07111D,
+  sub = 0x243447,
+  dim = 0x59697A,
+  cyan = 0x005C78,
+  green = 0x006B42,
+  yellow = 0x765100,
+  red = 0xA32018,
+  pink = 0x9B1F63,
+  violet = 0x463A9A,
+}
+
 APP.running = true
 APP.timers = {}
 APP.ui = {}
@@ -58,6 +89,7 @@ APP.config = {
   bridge_url = APP.DEFAULT_BRIDGE_URL,
   character = APP.CHARACTER,
   use_gif = APP.USE_GIF,
+  background_rgba = APP.BACKGROUND_RGBA,
   sleep_enabled = APP.SLEEP_ENABLED,
   sleep_while_running = APP.SLEEP_WHILE_RUNNING,
   sleep_after_seconds = APP.SLEEP_AFTER_SECONDS,
@@ -132,6 +164,50 @@ local function clamp(n, low, high)
   return n
 end
 
+local function parse_rgba(text, fallback_color, fallback_opa)
+  text = tostring(text or "")
+  local r, g, b, a = text:match("^%s*rgba%(%s*(%d+)%s*,%s*(%d+)%s*,%s*(%d+)%s*,%s*([%d%.]+)%s*%)%s*$")
+  if not r then
+    r, g, b = text:match("^%s*rgb%(%s*(%d+)%s*,%s*(%d+)%s*,%s*(%d+)%s*%)%s*$")
+    a = "1"
+  end
+  if not r then
+    return fallback_color or C.bg, fallback_opa or 255
+  end
+  r = clamp(r, 0, 255)
+  g = clamp(g, 0, 255)
+  b = clamp(b, 0, 255)
+  a = tonumber(a) or 1
+  if a > 1 and a <= 100 then
+    a = a / 100
+  end
+  a = clamp(a, 0, 1)
+  return r * 65536 + g * 256 + b, math.floor(a * 255 + 0.5)
+end
+
+local function background_style()
+  return parse_rgba(APP.config.background_rgba, C.bg, 255)
+end
+
+local function color_channels(color)
+  color = tonumber(color) or 0
+  local r = math.floor(color / 65536) % 256
+  local g = math.floor(color / 256) % 256
+  local b = color % 256
+  return r, g, b
+end
+
+local function apply_contrast_palette()
+  local color, opa = background_style()
+  local r, g, b = color_channels(color)
+  local alpha = clamp(opa, 0, 255) / 255
+  local luma = (0.2126 * r + 0.7152 * g + 0.0722 * b) * alpha
+  local palette = luma >= 145 and LIGHT_TEXT_PALETTE or DARK_TEXT_PALETTE
+  for k, v in pairs(palette) do
+    C[k] = v
+  end
+end
+
 local function sd_to_sdmmc(path)
   if type(path) == "string" and path:sub(1, 4) == "/sd/" then
     return "/" .. path:sub(5)
@@ -193,6 +269,9 @@ local function load_config()
   end
   if type(cfg.use_gif) == "boolean" then
     APP.config.use_gif = cfg.use_gif
+  end
+  if type(cfg.background_rgba) == "string" and cfg.background_rgba ~= "" then
+    APP.config.background_rgba = cfg.background_rgba
   end
   if type(cfg.sleep_enabled) == "boolean" then
     APP.config.sleep_enabled = cfg.sleep_enabled
@@ -282,6 +361,14 @@ local function set_opa(id, opa)
   end
 end
 
+local function apply_background()
+  local color, opa = background_style()
+  if UI.bg then
+    call(lv_obj_set_style_bg_color, UI.bg, color, MAIN_STYLE)
+    call(lv_obj_set_style_bg_opa, UI.bg, opa, MAIN_STYLE)
+  end
+end
+
 local function set_visible(id, visible)
   local hidden = rawget(_G, "LV_OBJ_FLAG_HIDDEN")
   if id and hidden and lv_obj_add_flag and lv_obj_clear_flag then
@@ -292,6 +379,30 @@ local function set_visible(id, visible)
     end
   end
   set_opa(id, visible and 255 or 0)
+end
+
+local function apply_text_contrast()
+  set_text_color(UI.title, C.text)
+  set_text_color(UI.mode_count, C.dim)
+  set_text_color(UI.footer_left, C.dim)
+  set_text_color(UI.footer_right, C.dim)
+  set_text_color(UI.scroll_mark, C.cyan)
+  set_text_color(UI.approve_tool, C.text)
+  set_text_color(UI.approve_hint1, C.sub)
+  set_text_color(UI.approve_hint2, C.sub)
+  set_text_color(UI.approve_left, C.green)
+  set_text_color(UI.approve_right, C.red)
+  set_text_color(UI.page_title, C.text)
+  set_text_color(UI.page_count, C.dim)
+  for i = 1, #(UI.hud_lines or {}) do
+    set_text_color(UI.hud_lines[i], i == 3 and C.text or C.sub)
+  end
+  for i = 1, #(UI.page_lines or {}) do
+    set_text_color(UI.page_lines[i], i == 1 and C.cyan or C.sub)
+  end
+  if UI.top_line then call(lv_obj_set_style_bg_color, UI.top_line, C.line, MAIN_STYLE) end
+  if UI.hud_line then call(lv_obj_set_style_bg_color, UI.hud_line, C.line, MAIN_STYLE) end
+  if UI.foot_line then call(lv_obj_set_style_bg_color, UI.foot_line, C.line, MAIN_STYLE) end
 end
 
 local function set_sleep_overlay(active)
@@ -661,7 +772,10 @@ local function draw_canvas_pet(state)
   if not UI.canvas then return end
   local cvs = UI.canvas
   if lv_canvas_frame_begin then pcall(lv_canvas_frame_begin, cvs) end
-  if lv_canvas_fill_bg then pcall(lv_canvas_fill_bg, cvs, C.bg, 255) end
+  if lv_canvas_fill_bg then
+    local bg_color, bg_opa = background_style()
+    pcall(lv_canvas_fill_bg, cvs, bg_color, bg_opa)
+  end
 
   local f = S.frame
   local bob = 0
@@ -906,6 +1020,8 @@ local function update_info_page()
 end
 
 local function update_ui()
+  apply_contrast_palette()
+  apply_background()
   local snap = S.snapshot or {}
   local state = choose_pet_state()
   S.pet_state = state
@@ -951,6 +1067,7 @@ local function update_ui()
   set_text(UI.footer_right, S.screen == 1 and "R scroll" or "R page")
   set_text(UI.approve_left, "L: approve")
   set_text(UI.approve_right, "R: deny")
+  apply_text_contrast()
   update_pet_view()
 end
 
@@ -1184,7 +1301,9 @@ local function build_ui()
   local bg = lv_obj_create(root)
   call(lv_obj_set_pos, bg, 0, 0)
   call(lv_obj_set_size, bg, APP.SCREEN_W, APP.SCREEN_H)
-  style_obj(bg, C.bg, 255, nil, 0)
+  local bg_color, bg_opa = background_style()
+  style_obj(bg, bg_color, bg_opa, nil, 0)
+  UI.bg = bg
 
   UI.title = label(root, 8, 17, 58, 18, "Codex", FONT_16, C.text, ALIGN_LEFT)
   UI.state_badge = label(root, 70, 19, 44, 14, "SLEEP", FONT_10, C.dim, ALIGN_LEFT)
@@ -1366,6 +1485,7 @@ function APP.stop()
 end
 
 load_config()
+apply_contrast_palette()
 S.last_activity_ms = now_ms()
 S.normal_brightness = get_screen_brightness() or 80
 build_ui()

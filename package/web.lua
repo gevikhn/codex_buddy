@@ -137,11 +137,12 @@ local function encode_json(value)
 
   local config = value.config or value
   return string.format(
-    '{"ok":%s,"config":{"bridge_url":"%s","character":"%s","use_gif":%s,"sleep_enabled":%s,"sleep_while_running":%s,"sleep_after_seconds":%d,"sleep_brightness":%d,"running_sleep_after_seconds":%d,"running_sleep_brightness":%d},"error":"%s","message":"%s"}',
+    '{"ok":%s,"config":{"bridge_url":"%s","character":"%s","use_gif":%s,"background_rgba":"%s","sleep_enabled":%s,"sleep_while_running":%s,"sleep_after_seconds":%d,"sleep_brightness":%d,"running_sleep_after_seconds":%d,"running_sleep_brightness":%d},"error":"%s","message":"%s"}',
     value.ok == false and "false" or "true",
     json_escape(config.bridge_url),
     json_escape(config.character),
     config.use_gif == false and "false" or "true",
+    json_escape(config.background_rgba or "rgba(0,0,0,1)"),
     config.sleep_enabled == false and "false" or "true",
     config.sleep_while_running == false and "false" or "true",
     number_value(config.sleep_after_seconds, 180, 10, 86400),
@@ -220,10 +221,11 @@ local function write_config(path, config)
   end
   if not raw then
     raw = string.format(
-      '{"bridge_url":"%s","character":"%s","use_gif":%s,"sleep_enabled":%s,"sleep_while_running":%s,"sleep_after_seconds":%d,"sleep_brightness":%d,"running_sleep_after_seconds":%d,"running_sleep_brightness":%d}',
+      '{"bridge_url":"%s","character":"%s","use_gif":%s,"background_rgba":"%s","sleep_enabled":%s,"sleep_while_running":%s,"sleep_after_seconds":%d,"sleep_brightness":%d,"running_sleep_after_seconds":%d,"running_sleep_brightness":%d}',
       json_escape(config.bridge_url),
       json_escape(config.character),
       config.use_gif == false and "false" or "true",
+      json_escape(config.background_rgba or "rgba(0,0,0,1)"),
       config.sleep_enabled == false and "false" or "true",
       config.sleep_while_running == false and "false" or "true",
       number_value(config.sleep_after_seconds, 180, 10, 86400),
@@ -278,6 +280,12 @@ h1{margin:0;font-size:28px;line-height:1.1;letter-spacing:0}
 .panel{padding:16px;border:1px solid var(--line);border-radius:var(--radius);background:linear-gradient(135deg,var(--panel),var(--panel2));box-shadow:var(--shadow)}
 .form{display:grid;gap:14px}
 .grid2{display:grid;grid-template-columns:1fr 160px;gap:10px}
+.advanced{border-top:1px solid var(--line);padding-top:4px}
+.advanced summary{min-height:44px;display:flex;align-items:center;justify-content:space-between;cursor:pointer;color:var(--text);font-weight:800;list-style:none}
+.advanced summary::-webkit-details-marker{display:none}
+.advanced summary:after{content:"+";width:24px;height:24px;display:inline-flex;align-items:center;justify-content:center;border:1px solid var(--line);border-radius:50%;color:var(--muted);font-weight:700}
+.advanced[open] summary:after{content:"-"}
+.advanced-body{display:grid;gap:14px;padding-top:8px}
 label{display:block;margin-bottom:6px;color:var(--muted);font-size:13px;font-weight:700}
 input,select{width:100%;min-height:44px;border:1px solid var(--line);border-radius:var(--radius);background:#fff;padding:0 11px;outline:none}
 input:focus,select:focus,button:focus-visible{border-color:rgba(20,118,200,.55);box-shadow:0 0 0 4px rgba(20,118,200,.14)}
@@ -367,6 +375,27 @@ button{min-height:44px;border:1px solid var(--line);border-radius:var(--radius);
         </div>
       </div>
 
+      <details class="advanced">
+        <summary>高级显示设置</summary>
+        <div class="advanced-body">
+          <div class="grid2">
+            <div>
+              <label for="backgroundInput">背景颜色（RGBA）</label>
+              <input id="backgroundInput" name="background_rgba" autocomplete="off" placeholder="rgba(0,0,0,1)">
+            </div>
+            <div>
+              <label for="backgroundColorInput">调色板</label>
+              <input id="backgroundColorInput" type="color" value="#000000">
+            </div>
+          </div>
+
+          <div>
+            <label for="backgroundAlphaInput">背景透明度</label>
+            <input id="backgroundAlphaInput" type="number" min="0" max="1" step="0.05" inputmode="decimal">
+          </div>
+        </div>
+      </details>
+
       <div class="actions">
         <button class="primary" type="submit">保存并应用</button>
         <button type="button" id="reloadButton">重新读取</button>
@@ -399,6 +428,9 @@ const bridgeInput = document.getElementById("bridgeInput");
 const characterInput = document.getElementById("characterInput");
 const gifSelect = document.getElementById("gifSelect");
 const gifToggle = document.getElementById("gifToggle");
+const backgroundInput = document.getElementById("backgroundInput");
+const backgroundColorInput = document.getElementById("backgroundColorInput");
+const backgroundAlphaInput = document.getElementById("backgroundAlphaInput");
 const sleepToggle = document.getElementById("sleepToggle");
 const runningSleepToggle = document.getElementById("runningSleepToggle");
 const sleepAfterInput = document.getElementById("sleepAfterInput");
@@ -437,6 +469,57 @@ function syncGifFromToggle(){
   gifSelect.value = gifToggle.checked ? "true" : "false";
 }
 
+function clampNumber(value, min, max, fallback){
+  const n = Number(value);
+  if(!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+function rgbToHex(r, g, b){
+  return "#" + [r,g,b].map((v) => Math.max(0, Math.min(255, Number(v) || 0)).toString(16).padStart(2, "0")).join("");
+}
+
+function hexToRgb(hex){
+  const clean = String(hex || "").replace("#", "");
+  if(!/^[0-9a-fA-F]{6}$/.test(clean)) return {r:0,g:0,b:0};
+  return {
+    r: parseInt(clean.slice(0,2), 16),
+    g: parseInt(clean.slice(2,4), 16),
+    b: parseInt(clean.slice(4,6), 16)
+  };
+}
+
+function parseRgba(text){
+  const match = String(text || "").match(/^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*([0-9.]+))?\s*\)$/i);
+  if(!match) return {r:0,g:0,b:0,a:1};
+  let a = match[4] == null ? 1 : Number(match[4]);
+  if(Number.isFinite(a) && a > 1 && a <= 100) a = a / 100;
+  return {
+    r: Math.max(0, Math.min(255, Number(match[1]) || 0)),
+    g: Math.max(0, Math.min(255, Number(match[2]) || 0)),
+    b: Math.max(0, Math.min(255, Number(match[3]) || 0)),
+    a: clampNumber(a, 0, 1, 1)
+  };
+}
+
+function formatRgba(r, g, b, a){
+  const alpha = clampNumber(a, 0, 1, 1);
+  const alphaText = String(Math.round(alpha * 100) / 100);
+  return "rgba(" + Math.round(r) + "," + Math.round(g) + "," + Math.round(b) + "," + alphaText + ")";
+}
+
+function syncBackgroundFromText(){
+  const rgba = parseRgba(backgroundInput.value || "rgba(0,0,0,1)");
+  backgroundColorInput.value = rgbToHex(rgba.r, rgba.g, rgba.b);
+  backgroundAlphaInput.value = String(rgba.a);
+}
+
+function syncBackgroundFromPicker(){
+  const rgb = hexToRgb(backgroundColorInput.value);
+  const alpha = clampNumber(backgroundAlphaInput.value, 0, 1, 1);
+  backgroundInput.value = formatRgba(rgb.r, rgb.g, rgb.b, alpha);
+}
+
 async function loadConfig(){
   const res = await fetch(API + "/config?_=" + Date.now(), {cache:"no-store"});
   if(!res.ok) throw new Error("HTTP " + res.status);
@@ -445,6 +528,8 @@ async function loadConfig(){
   bridgeInput.value = cfg.bridge_url || "";
   characterInput.value = cfg.character || "bufo";
   gifSelect.value = cfg.use_gif === false ? "false" : "true";
+  backgroundInput.value = cfg.background_rgba || "rgba(0,0,0,1)";
+  syncBackgroundFromText();
   sleepToggle.checked = cfg.sleep_enabled !== false;
   runningSleepToggle.checked = cfg.sleep_while_running !== false;
   sleepAfterInput.value = String(cfg.sleep_after_seconds || 180);
@@ -463,6 +548,7 @@ async function saveConfig(ev){
     bridge_url: bridgeInput.value.trim(),
     character: characterInput.value.trim() || "bufo",
     use_gif: gifSelect.value,
+    background_rgba: backgroundInput.value.trim() || "rgba(0,0,0,1)",
     sleep_enabled: sleepToggle.checked ? "true" : "false",
     sleep_while_running: runningSleepToggle.checked ? "true" : "false",
     sleep_after_seconds: sleepAfterInput.value || "180",
@@ -479,6 +565,8 @@ async function saveConfig(ev){
   bridgeInput.value = cfg.bridge_url || bridgeInput.value;
   characterInput.value = cfg.character || characterInput.value;
   gifSelect.value = cfg.use_gif === false ? "false" : "true";
+  backgroundInput.value = cfg.background_rgba || backgroundInput.value || "rgba(0,0,0,1)";
+  syncBackgroundFromText();
   sleepToggle.checked = cfg.sleep_enabled !== false;
   runningSleepToggle.checked = cfg.sleep_while_running !== false;
   sleepAfterInput.value = String(cfg.sleep_after_seconds || sleepAfterInput.value || 180);
@@ -520,6 +608,9 @@ document.getElementById("reloadButton").addEventListener("click", () => {
 });
 gifSelect.addEventListener("change", syncGifFromSelect);
 gifToggle.addEventListener("change", syncGifFromToggle);
+backgroundInput.addEventListener("change", syncBackgroundFromText);
+backgroundColorInput.addEventListener("input", syncBackgroundFromPicker);
+backgroundAlphaInput.addEventListener("input", syncBackgroundFromPicker);
 
 loadConfig().catch((err) => setStatus("配置读取失败：" + err.message, "error"));
 loadStatus().catch((err) => setRuntimeStatus("运行状态读取失败：" + err.message, "error"));
@@ -553,6 +644,7 @@ function Web.new(opts)
         bridge_url = self.config.bridge_url,
         character = self.config.character,
         use_gif = self.config.use_gif ~= false,
+        background_rgba = self.config.background_rgba or "rgba(0,0,0,1)",
         sleep_enabled = self.config.sleep_enabled ~= false,
         sleep_while_running = self.config.sleep_while_running ~= false,
         sleep_after_seconds = number_value(self.config.sleep_after_seconds, 180, 10, 86400),
@@ -596,6 +688,11 @@ function Web.new(opts)
     if type(disk_cfg.use_gif) == "boolean" then
       self.config.use_gif = disk_cfg.use_gif
     end
+    if type(disk_cfg.background_rgba) == "string" and disk_cfg.background_rgba ~= "" then
+      self.config.background_rgba = disk_cfg.background_rgba
+    elseif type(self.config.background_rgba) ~= "string" or self.config.background_rgba == "" then
+      self.config.background_rgba = "rgba(0,0,0,1)"
+    end
     if type(disk_cfg.sleep_enabled) == "boolean" then
       self.config.sleep_enabled = disk_cfg.sleep_enabled
     end
@@ -622,6 +719,7 @@ function Web.new(opts)
     local bridge_url = trim(q.bridge_url)
     local character = trim(q.character)
     local use_gif = bool_value(q.use_gif, true)
+    local background_rgba = trim(q.background_rgba)
     local sleep_enabled = bool_value(q.sleep_enabled, true)
     local sleep_while_running = bool_value(q.sleep_while_running, true)
     local sleep_after_seconds = number_value(q.sleep_after_seconds, 180, 10, 86400)
@@ -639,11 +737,15 @@ function Web.new(opts)
     if character == "" then
       character = "bufo"
     end
+    if background_rgba == "" or not background_rgba:match("^rgba?%(") then
+      background_rgba = "rgba(0,0,0,1)"
+    end
 
     local config = read_config(self.config_path)
     config.bridge_url = bridge_url
     config.character = character
     config.use_gif = use_gif
+    config.background_rgba = background_rgba
     config.sleep_enabled = sleep_enabled
     config.sleep_while_running = sleep_while_running
     config.sleep_after_seconds = sleep_after_seconds
@@ -663,6 +765,7 @@ function Web.new(opts)
     self.config.bridge_url = bridge_url
     self.config.character = character
     self.config.use_gif = use_gif
+    self.config.background_rgba = background_rgba
     self.config.sleep_enabled = sleep_enabled
     self.config.sleep_while_running = sleep_while_running
     self.config.sleep_after_seconds = sleep_after_seconds
