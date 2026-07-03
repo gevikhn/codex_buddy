@@ -12,6 +12,8 @@ CODEX_BUDDY_APP = {
   ANIM_MS = 220,
   OFFLINE_MS = 12000,
   STICKY_MS = 4500,
+  NAV_DEBOUNCE_MS = 350,
+  NAV_LOCK_MS = 1600,
   USE_GIF = true,
   CHARACTER = "bufo",
 }
@@ -45,6 +47,7 @@ local C = {
 APP.running = true
 APP.timers = {}
 APP.ui = {}
+APP.web = nil
 APP.config = {
   bridge_url = APP.DEFAULT_BRIDGE_URL,
   character = APP.CHARACTER,
@@ -70,6 +73,10 @@ APP.state = {
   prompt_arrived_ms = 0,
   last_prompt_id = "",
   last_action = "",
+  nav_last_ms = 0,
+  nav_active_dir = nil,
+  nav_active_ms = 0,
+  nav_suppress_until_ms = 0,
 }
 
 local S = APP.state
@@ -891,8 +898,69 @@ local function next_subpage()
   update_ui()
 end
 
-local function on_left(evt_type)
-  if key and evt_type ~= key.SHORT and evt_type ~= key.START then
+local function nav_event_allowed(evt_type, dir, ts_ms)
+  local event_ms = type(ts_ms) == "number" and ts_ms or now_ms()
+  if key then
+    if key.LONG_END ~= nil and evt_type == key.LONG_END then
+      if S.nav_active_dir == dir then
+        S.nav_active_dir = nil
+        S.nav_active_ms = 0
+      end
+      S.nav_suppress_until_ms = event_ms + APP.NAV_DEBOUNCE_MS
+      return false
+    end
+
+    if evt_type ~= key.START and evt_type ~= key.SHORT then
+      return false
+    end
+  end
+
+  if S.nav_active_dir ~= nil then
+    if key and evt_type == key.SHORT then
+      S.nav_active_dir = nil
+      S.nav_active_ms = 0
+      S.nav_suppress_until_ms = event_ms + APP.NAV_DEBOUNCE_MS
+      return false
+    end
+
+    local held = event_ms - (S.nav_active_ms or 0)
+    if held >= 0 and held < APP.NAV_LOCK_MS then
+      return false
+    end
+    if S.nav_active_dir == dir then
+      S.nav_active_dir = nil
+      S.nav_active_ms = 0
+    else
+      S.nav_suppress_until_ms = event_ms + APP.NAV_DEBOUNCE_MS
+      return false
+    end
+  end
+
+  if S.nav_suppress_until_ms > 0 and event_ms < S.nav_suppress_until_ms then
+    return false
+  end
+
+  local elapsed = event_ms - (S.nav_last_ms or 0)
+  if S.nav_last_ms > 0 and elapsed >= 0 and elapsed < APP.NAV_DEBOUNCE_MS then
+    return false
+  end
+
+  S.nav_last_ms = event_ms
+  if key and evt_type == key.START then
+    S.nav_active_dir = dir
+    S.nav_active_ms = event_ms
+    S.nav_suppress_until_ms = event_ms + APP.NAV_LOCK_MS
+  else
+    S.nav_active_dir = nil
+    S.nav_active_ms = 0
+    S.nav_suppress_until_ms = event_ms + APP.NAV_DEBOUNCE_MS
+  end
+
+  return true
+end
+
+local function on_left(evt_type, ts_ms)
+  if not nav_event_allowed(evt_type, "left", ts_ms) then
     return
   end
   if current_prompt() then
@@ -902,8 +970,8 @@ local function on_left(evt_type)
   end
 end
 
-local function on_right(evt_type)
-  if key and evt_type ~= key.SHORT and evt_type ~= key.START then
+local function on_right(evt_type, ts_ms)
+  if not nav_event_allowed(evt_type, "right", ts_ms) then
     return
   end
   if current_prompt() then
@@ -1025,12 +1093,48 @@ local function bind_keys()
   if not key or not key.on then
     return
   end
-  key.on(key.LEFT, function(evt_type)
-    on_left(evt_type)
+  key.on(key.LEFT, function(evt_type, ts_ms)
+    on_left(evt_type, ts_ms)
   end)
-  key.on(key.RIGHT, function(evt_type)
-    on_right(evt_type)
+  key.on(key.RIGHT, function(evt_type, ts_ms)
+    on_right(evt_type, ts_ms)
   end)
+end
+
+local function start_webui()
+  local web_path = APP.APP_DIR .. "/web.lua"
+  local exists = true
+  if file and file.stat then
+    local ok, st = pcall(function() return file.stat(web_path) end)
+    exists = ok and st ~= nil
+  elseif file and file.exists then
+    local ok, ret = pcall(function() return file.exists(web_path) end)
+    exists = ok and ret == true
+  end
+  if not exists then
+    return
+  end
+
+  local ok, web_mod = pcall(dofile, web_path)
+  if not ok or type(web_mod) ~= "table" or type(web_mod.new) ~= "function" then
+    return
+  end
+
+  local web = web_mod.new({
+    config = APP.config,
+    config_path = APP.APP_DIR .. "/config.json",
+    route_base = "/codex_buddy",
+    on_update = function()
+      S.shown_gif_state = nil
+      S.last_error = "config updated"
+      update_ui()
+      fetch_state()
+    end,
+  })
+  APP.web = web
+  if web and web.start then
+    pcall(function() web:start() end)
+  end
 end
 
 function APP.stop()
@@ -1042,6 +1146,10 @@ function APP.stop()
     end)
   end
   APP.timers = {}
+  if APP.web and APP.web.stop then
+    pcall(function() APP.web:stop("app stop") end)
+  end
+  APP.web = nil
   if key and key.off then
     pcall(key.off, key.LEFT)
     pcall(key.off, key.RIGHT)
@@ -1054,6 +1162,7 @@ end
 load_config()
 build_ui()
 bind_keys()
+start_webui()
 start_timers()
 update_ui()
 fetch_state()

@@ -126,6 +126,7 @@ http://电脑ip:8788/health
   "running": 1,
   "waiting": 0,
   "tokens_today": 12000,
+  "tokens": 64000,
   "cost_today": 0.25,
   "cost_month": 3.5,
   "quota_5h_pct": 80,
@@ -181,12 +182,13 @@ bridge 服务返回 `200` 或 `202` 时，设备端会认为提交成功并重�
 2. `CodexSessionReader` 定位 Codex 数据目录，默认使用 `%CODEX_HOME%` 或 `%USERPROFILE%\.codex`。
 3. 在 `sessions` 目录下查找最新的 `*.jsonl` session 文件，并只读取末尾一段日志，避免每次轮询读取过多内容。
 4. 解析 Codex 事件，包括 `session_meta`、`turn_context`、`task_started`、`task_complete`、`turn_aborted`、`error`、`token_count.rate_limits` 和工具调用事件。
-5. 根据事件计算设备端状态：运行中为 `busy`，等待授权为 `attention`，完成为 `celebrate`，错误或中断为 `dizzy`，空闲为 `idle`。
-6. 从 `token_count.rate_limits` 计算剩余额度：`quota_5h_pct` 和 `quota_7d_pct`。
-7. 实现 `GET /state`，把会话数量、运行状态、等待状态、token、额度、消息列表、授权提示和角色状态返回给设备端。
-8. 实现 `POST /permission`，接收设备端提交的 `once`、`approve` 或 `deny`，并记录到 `last_permission`。
-9. 可选使用 `--state-file state.json` 合并手工状态，用于调试或临时覆盖 `/state` 字段。
-10. 如果没有找到 Codex session，服务仍会返回稳定 JSON，设备端会显示无 Codex 会话或离线/睡眠状态。
+5. 参考 cc-switch 的 Codex session 用量口径，按相邻 `token_count.total_token_usage` 计算 token delta；`tokens_today` 表示本地当天用量，`tokens` 表示最近 7 天用量。当天用量最多每 30 秒扫描一次，7 天窗口只在服务启动、每小时或本地日期窗口变化时全量扫描，中间用当天新增 token delta 累加模拟。
+6. 根据事件计算设备端状态：运行中为 `busy`，等待授权为 `attention`，完成为 `celebrate`，错误或中断为 `dizzy`，空闲为 `idle`。
+7. 从 `token_count.rate_limits` 计算剩余额度：`quota_5h_pct` 和 `quota_7d_pct`。
+8. 实现 `GET /state`，把会话数量、运行状态、等待状态、token、额度、消息列表、授权提示和角色状态返回给设备端。
+9. 实现 `POST /permission`，接收设备端提交的 `once`、`approve` 或 `deny`，并记录到 `last_permission`。
+10. 可选使用 `--state-file state.json` 合并手工状态，用于调试或临时覆盖 `/state` 字段。
+11. 如果没有找到 Codex session，服务仍会返回稳定 JSON，设备端会显示无 Codex 会话或离线/睡眠状态。
 
 注意：当前 bridge 会记录设备端授权选择，但不会直接替 VSCode Codex 执行批准动作，因为 VSCode Codex 没有向这个 bridge 暴露外部授权 API。
 

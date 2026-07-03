@@ -4,7 +4,7 @@ import json
 import os
 import re
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
@@ -13,6 +13,8 @@ from urllib.parse import urlparse
 TAIL_BYTES_DEFAULT = 2 * 1024 * 1024
 RECENT_COMPLETE_SECONDS = 12
 RECENT_ERROR_SECONDS = 90
+TOKEN_TODAY_SCAN_SECONDS = 30
+TOKEN_WINDOW_SCAN_SECONDS = 60 * 60
 
 
 def clamp_pct(value):
@@ -94,6 +96,64 @@ def read_jsonl_tail(path, limit_bytes):
     return events
 
 
+def int_value(value, default=0):
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    try:
+        return int(str(value))
+    except (TypeError, ValueError):
+        return default
+
+
+def token_usage_units(usage):
+    if not isinstance(usage, dict):
+        return None
+    input_tokens = int_value(usage.get("input_tokens"))
+    output_tokens = int_value(usage.get("output_tokens"))
+    total_tokens = int_value(usage.get("total_tokens"))
+    if input_tokens > 0 or output_tokens > 0:
+        return max(0, input_tokens + output_tokens)
+    return max(0, total_tokens)
+
+
+def token_usage_tuple(usage):
+    if not isinstance(usage, dict):
+        return None
+    return (
+        max(0, int_value(usage.get("input_tokens"))),
+        max(0, int_value(usage.get("output_tokens"))),
+        max(0, int_value(usage.get("total_tokens"))),
+    )
+
+
+def token_tuple_units(values):
+    input_tokens, output_tokens, total_tokens = values
+    if input_tokens > 0 or output_tokens > 0:
+        return input_tokens + output_tokens
+    return total_tokens
+
+
+def token_tuple_delta(prev, current):
+    if prev is None:
+        return token_tuple_units(current)
+    input_delta = max(0, current[0] - prev[0])
+    output_delta = max(0, current[1] - prev[1])
+    if input_delta > 0 or output_delta > 0:
+        return input_delta + output_delta
+    return max(0, current[2] - prev[2])
+
+
+def local_usage_windows(now):
+    local_now = datetime.fromtimestamp(now).astimezone()
+    today_start_dt = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
+    week_start_dt = today_start_dt - timedelta(days=6)
+    return today_start_dt.timestamp(), week_start_dt.timestamp()
+
+
 def tail_unique(values, count):
     seen = set()
     out = []
@@ -117,6 +177,23 @@ class CodexSessionReader:
         self.manual_state = {}
         self.last_permission = None
         self.seq = 0
+        self.token_usage = {
+            "tokens_today": 0,
+            "tokens": 0,
+            "today_files_scanned": 0,
+            "window_files_scanned": 0,
+            "today_start": None,
+            "week_start": None,
+            "today_scanned_at": 0,
+            "window_scanned_at": 0,
+        }
+        self.token_usage_today_scan_at = 0.0
+        self.token_usage_window_scan_at = 0.0
+        self.token_usage_prev_today = None
+        try:
+            self.refresh_token_usage(time.time())
+        except Exception as exc:
+            print(f"[warn] initial token usage scan failed: {exc}")
 
     def load_manual_state(self):
         if not self.state_file:
@@ -149,6 +226,124 @@ class CodexSessionReader:
                 latest_mtime = mtime
         return latest
 
+    def recent_session_files(self, start_ts):
+        files = []
+        roots = [self.sessions_dir, self.codex_home / "archived_sessions"]
+        for root in roots:
+            if not root.exists():
+                continue
+            try:
+                candidates = root.rglob("*.jsonl") if root.is_dir() else []
+                for path in candidates:
+                    try:
+                        stat = path.stat()
+                    except OSError:
+                        continue
+                    if stat.st_mtime >= start_ts:
+                        files.append(path)
+            except OSError:
+                continue
+        files.sort()
+        return files
+
+    def scan_token_usage_window(self, start_ts):
+        tokens = 0
+        files_scanned = 0
+
+        for file_path in self.recent_session_files(start_ts):
+            prev_total = None
+            files_scanned += 1
+            try:
+                file_mtime = file_path.stat().st_mtime
+                with file_path.open("r", encoding="utf-8", errors="replace") as handle:
+                    for raw_line in handle:
+                        if '"event_msg"' not in raw_line or '"token_count"' not in raw_line:
+                            continue
+                        try:
+                            event = json.loads(raw_line)
+                        except json.JSONDecodeError:
+                            continue
+                        if event.get("type") != "event_msg":
+                            continue
+                        payload = event.get("payload") or {}
+                        if not isinstance(payload, dict) or payload.get("type") != "token_count":
+                            continue
+
+                        info = payload.get("info") or {}
+                        if not isinstance(info, dict):
+                            continue
+
+                        if "total_token_usage" in info:
+                            current_total = token_usage_tuple(info.get("total_token_usage"))
+                            if current_total is None:
+                                continue
+                            delta = token_tuple_delta(prev_total, current_total)
+                            prev_total = current_total
+                        else:
+                            delta = token_usage_units(info.get("last_token_usage")) or 0
+
+                        if delta <= 0:
+                            continue
+
+                        ts = parse_ts(event.get("timestamp")) or file_mtime
+                        if ts >= start_ts:
+                            tokens += delta
+            except OSError:
+                continue
+
+        return tokens, files_scanned
+
+    def refresh_token_usage(self, now):
+        today_start, week_start = local_usage_windows(now)
+        cached_today_start = self.token_usage.get("today_start")
+        cached_week_start = self.token_usage.get("week_start")
+
+        need_window_scan = (
+            self.token_usage_window_scan_at <= 0
+            or now - self.token_usage_window_scan_at >= TOKEN_WINDOW_SCAN_SECONDS
+            or cached_week_start != int(week_start)
+        )
+        need_today_scan = (
+            need_window_scan
+            or self.token_usage_today_scan_at <= 0
+            or now - self.token_usage_today_scan_at >= TOKEN_TODAY_SCAN_SECONDS
+            or cached_today_start != int(today_start)
+        )
+
+        if need_window_scan:
+            tokens_7d, window_files = self.scan_token_usage_window(week_start)
+            self.token_usage["tokens"] = tokens_7d
+            self.token_usage["window_files_scanned"] = window_files
+            self.token_usage["window_scanned_at"] = int(now)
+            self.token_usage["week_start"] = int(week_start)
+            self.token_usage_window_scan_at = now
+
+        if need_today_scan:
+            tokens_today, today_files = self.scan_token_usage_window(today_start)
+            prev_today = self.token_usage_prev_today
+            same_day = cached_today_start == int(today_start)
+            today_delta = tokens_today - prev_today if same_day and prev_today is not None else 0
+
+            if today_delta < 0 and not need_window_scan:
+                tokens_7d, window_files = self.scan_token_usage_window(week_start)
+                self.token_usage["tokens"] = tokens_7d
+                self.token_usage["window_files_scanned"] = window_files
+                self.token_usage["window_scanned_at"] = int(now)
+                self.token_usage["week_start"] = int(week_start)
+                self.token_usage_window_scan_at = now
+                today_delta = 0
+            elif today_delta > 0 and not need_window_scan:
+                self.token_usage["tokens"] = int_value(self.token_usage.get("tokens")) + today_delta
+
+            self.token_usage["tokens_today"] = tokens_today
+            self.token_usage["today_files_scanned"] = today_files
+            self.token_usage["today_scanned_at"] = int(now)
+            self.token_usage["today_start"] = int(today_start)
+            self.token_usage_today_scan_at = now
+            self.token_usage_prev_today = tokens_today
+
+        return self.token_usage
+
     def snapshot(self):
         self.seq += 1
         self.load_manual_state()
@@ -156,6 +351,16 @@ class CodexSessionReader:
         path = self.latest_session_file()
         if not path:
             data = self.empty_snapshot("No Codex session", now)
+            token_windows = self.refresh_token_usage(now)
+            data["tokens_today"] = token_windows.get("tokens_today")
+            data["tokens"] = token_windows.get("tokens")
+            data["source"]["token_usage_files"] = token_windows.get("window_files_scanned")
+            data["source"]["token_usage_today_files"] = token_windows.get("today_files_scanned")
+            data["source"]["token_usage_window_files"] = token_windows.get("window_files_scanned")
+            data["source"]["token_usage_today_scanned_at"] = token_windows.get("today_scanned_at")
+            data["source"]["token_usage_window_scanned_at"] = token_windows.get("window_scanned_at")
+            data["source"]["token_usage_today_start"] = token_windows.get("today_start")
+            data["source"]["token_usage_week_start"] = token_windows.get("week_start")
             data.update(self.manual_state)
             return data
 
@@ -311,10 +516,9 @@ class CodexSessionReader:
         secondary = rate_limits.get("secondary") or {}
         quota_5h = self.remaining_percent(primary)
         quota_7d = self.remaining_percent(secondary)
-        total_usage = token_info.get("total_token_usage") or {}
         last_usage = token_info.get("last_token_usage") or {}
-        total_tokens = total_usage.get("total_tokens")
         last_tokens = last_usage.get("total_tokens")
+        token_windows = self.refresh_token_usage(now)
 
         approval_prompt = self.find_approval_prompt(pending_calls)
         waiting = 1 if approval_prompt else 0
@@ -372,8 +576,8 @@ class CodexSessionReader:
             "waiting": waiting,
             "msg": msg,
             "entries": tail_unique(entries, 5),
-            "tokens_today": total_tokens,
-            "tokens": total_tokens,
+            "tokens_today": token_windows.get("tokens_today"),
+            "tokens": token_windows.get("tokens"),
             "last_tokens": last_tokens,
             "quota_pct": quota_5h,
             "quota_5h_pct": quota_5h,
@@ -403,6 +607,13 @@ class CodexSessionReader:
                 "approval_policy": turn.get("approval_policy"),
                 "plan_type": rate_limits.get("plan_type"),
                 "rate_limit_id": rate_limits.get("limit_id"),
+                "token_usage_files": token_windows.get("window_files_scanned"),
+                "token_usage_today_files": token_windows.get("today_files_scanned"),
+                "token_usage_window_files": token_windows.get("window_files_scanned"),
+                "token_usage_today_scanned_at": token_windows.get("today_scanned_at"),
+                "token_usage_window_scanned_at": token_windows.get("window_scanned_at"),
+                "token_usage_today_start": token_windows.get("today_start"),
+                "token_usage_week_start": token_windows.get("week_start"),
             },
         }
         return data
