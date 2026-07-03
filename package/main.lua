@@ -16,6 +16,12 @@ CODEX_BUDDY_APP = {
   NAV_LOCK_MS = 1600,
   USE_GIF = true,
   CHARACTER = "bufo",
+  SLEEP_ENABLED = true,
+  SLEEP_WHILE_RUNNING = true,
+  SLEEP_AFTER_SECONDS = 180,
+  SLEEP_BRIGHTNESS = 15,
+  RUNNING_SLEEP_AFTER_SECONDS = 600,
+  RUNNING_SLEEP_BRIGHTNESS = 8,
 }
 
 local APP = CODEX_BUDDY_APP
@@ -52,6 +58,12 @@ APP.config = {
   bridge_url = APP.DEFAULT_BRIDGE_URL,
   character = APP.CHARACTER,
   use_gif = APP.USE_GIF,
+  sleep_enabled = APP.SLEEP_ENABLED,
+  sleep_while_running = APP.SLEEP_WHILE_RUNNING,
+  sleep_after_seconds = APP.SLEEP_AFTER_SECONDS,
+  sleep_brightness = APP.SLEEP_BRIGHTNESS,
+  running_sleep_after_seconds = APP.RUNNING_SLEEP_AFTER_SECONDS,
+  running_sleep_brightness = APP.RUNNING_SLEEP_BRIGHTNESS,
 }
 APP.state = {
   snapshot = nil,
@@ -77,6 +89,10 @@ APP.state = {
   nav_active_dir = nil,
   nav_active_ms = 0,
   nav_suppress_until_ms = 0,
+  last_activity_ms = 0,
+  last_activity_signature = nil,
+  dimmed = false,
+  normal_brightness = nil,
 }
 
 local S = APP.state
@@ -178,6 +194,24 @@ local function load_config()
   if type(cfg.use_gif) == "boolean" then
     APP.config.use_gif = cfg.use_gif
   end
+  if type(cfg.sleep_enabled) == "boolean" then
+    APP.config.sleep_enabled = cfg.sleep_enabled
+  end
+  if type(cfg.sleep_while_running) == "boolean" then
+    APP.config.sleep_while_running = cfg.sleep_while_running
+  end
+  if tonumber(cfg.sleep_after_seconds) then
+    APP.config.sleep_after_seconds = clamp(cfg.sleep_after_seconds, 10, 86400)
+  end
+  if tonumber(cfg.sleep_brightness) then
+    APP.config.sleep_brightness = clamp(cfg.sleep_brightness, 0, 100)
+  end
+  if tonumber(cfg.running_sleep_after_seconds) then
+    APP.config.running_sleep_after_seconds = clamp(cfg.running_sleep_after_seconds, 10, 86400)
+  end
+  if tonumber(cfg.running_sleep_brightness) then
+    APP.config.running_sleep_brightness = clamp(cfg.running_sleep_brightness, 0, 100)
+  end
 end
 
 local function call(fn, ...)
@@ -258,6 +292,26 @@ local function set_visible(id, visible)
     end
   end
   set_opa(id, visible and 255 or 0)
+end
+
+local function set_sleep_overlay(active)
+  local overlay = UI.sleep_overlay
+  if not overlay then
+    return
+  end
+  if active and lv_obj_move_foreground then
+    call(lv_obj_move_foreground, overlay)
+  end
+  local hidden = rawget(_G, "LV_OBJ_FLAG_HIDDEN")
+  if hidden and lv_obj_add_flag and lv_obj_clear_flag then
+    if active then
+      call(lv_obj_clear_flag, overlay, hidden)
+    else
+      call(lv_obj_add_flag, overlay, hidden)
+    end
+  end
+  call(lv_obj_set_style_bg_opa, overlay, active and 210 or 0, MAIN_STYLE)
+  call(lv_obj_set_style_opa, overlay, active and 255 or 0, MAIN_STYLE)
 end
 
 local function token_int_text(value)
@@ -383,6 +437,139 @@ local function current_prompt()
     return snap.prompt
   end
   return nil
+end
+
+local function get_screen_brightness()
+  if not sys or not sys.getbrightness then
+    return nil
+  end
+  local ok, value = pcall(function()
+    return sys.getbrightness()
+  end)
+  if ok and type(value) == "number" then
+    return clamp(value, 0, 100)
+  end
+  return nil
+end
+
+local function set_screen_brightness(level)
+  if not sys or not sys.setbrightness then
+    return false
+  end
+  local target = clamp(level, 0, 100)
+  local ok, ret = pcall(function()
+    return sys.setbrightness(target)
+  end)
+  return ok and ret ~= false
+end
+
+local function restore_brightness()
+  if S.dimmed then
+    set_screen_brightness(S.normal_brightness or get_screen_brightness() or 80)
+    S.dimmed = false
+    set_sleep_overlay(false)
+  end
+end
+
+local function mark_activity()
+  S.last_activity_ms = now_ms()
+  restore_brightness()
+end
+
+local function append_signature_part(parts, value)
+  parts[#parts + 1] = text_or(value, "")
+end
+
+local function snapshot_activity_signature(doc)
+  if type(doc) ~= "table" then
+    return "bad"
+  end
+  local parts = {}
+  append_signature_part(parts, doc.event)
+  append_signature_part(parts, doc.running)
+  append_signature_part(parts, doc.waiting)
+  append_signature_part(parts, doc.total)
+  append_signature_part(parts, doc.msg)
+  append_signature_part(parts, doc.error)
+  append_signature_part(parts, doc.last_agent_message)
+  append_signature_part(parts, doc.last_user_message)
+  if type(doc.pet) == "table" then
+    append_signature_part(parts, doc.pet.state)
+    append_signature_part(parts, doc.pet.text)
+  end
+  if type(doc.prompt) == "table" then
+    append_signature_part(parts, doc.prompt.id or doc.prompt.request_id)
+    append_signature_part(parts, doc.prompt.title)
+    append_signature_part(parts, doc.prompt.reason)
+  end
+  if type(doc.entries) == "table" then
+    for i = 1, math.min(#doc.entries, 5) do
+      append_signature_part(parts, doc.entries[i])
+    end
+  end
+  if type(doc.source) == "table" then
+    append_signature_part(parts, doc.source.session)
+  end
+  return table.concat(parts, "\n")
+end
+
+local function is_running_or_busy()
+  local snap = S.snapshot or {}
+  if (tonumber(snap.running) or 0) > 0 then
+    return true
+  end
+  if type(snap.pet) == "table" and snap.pet.state == "busy" then
+    return true
+  end
+  return S.pet_state == "busy"
+end
+
+local function sleep_profile()
+  if is_running_or_busy() then
+    return {
+      name = "running",
+      allowed = APP.config.sleep_while_running ~= false,
+      after_seconds = clamp(APP.config.running_sleep_after_seconds or APP.RUNNING_SLEEP_AFTER_SECONDS, 10, 86400),
+      brightness = clamp(APP.config.running_sleep_brightness or APP.RUNNING_SLEEP_BRIGHTNESS, 0, 100),
+    }
+  end
+  return {
+    name = "idle",
+    allowed = true,
+    after_seconds = clamp(APP.config.sleep_after_seconds or APP.SLEEP_AFTER_SECONDS, 10, 86400),
+    brightness = clamp(APP.config.sleep_brightness or APP.SLEEP_BRIGHTNESS, 0, 100),
+  }
+end
+
+local function maybe_dim_display()
+  if APP.config.sleep_enabled == false then
+    restore_brightness()
+    S.last_activity_ms = now_ms()
+    return
+  end
+  if current_prompt() then
+    mark_activity()
+    return
+  end
+  local now = now_ms()
+  if S.last_activity_ms <= 0 then
+    S.last_activity_ms = now
+    return
+  end
+  local profile = sleep_profile()
+  if not profile.allowed then
+    restore_brightness()
+    S.last_activity_ms = now
+    return
+  end
+  local after_ms = profile.after_seconds * 1000
+  if not S.dimmed and now - S.last_activity_ms >= after_ms then
+    S.normal_brightness = get_screen_brightness() or S.normal_brightness or 80
+    if set_screen_brightness(profile.brightness) then
+      S.dimmed = true
+      set_sleep_overlay(true)
+    end
+  end
 end
 
 local function set_sticky(state)
@@ -776,6 +963,13 @@ local function handle_snapshot(doc)
     return
   end
 
+  local was_online = S.online
+  local signature = snapshot_activity_signature(doc)
+  if signature ~= S.last_activity_signature or not was_online then
+    S.last_activity_signature = signature
+    mark_activity()
+  end
+
   S.snapshot = doc
   S.online = true
   S.last_error = nil
@@ -963,6 +1157,7 @@ local function on_left(evt_type, ts_ms)
   if not nav_event_allowed(evt_type, "left", ts_ms) then
     return
   end
+  mark_activity()
   if current_prompt() then
     post_permission("once")
   else
@@ -974,6 +1169,7 @@ local function on_right(evt_type, ts_ms)
   if not nav_event_allowed(evt_type, "right", ts_ms) then
     return
   end
+  mark_activity()
   if current_prompt() then
     post_permission("deny")
   else
@@ -1063,6 +1259,12 @@ local function build_ui()
   UI.foot_line = foot_line
   UI.footer_left = label(root, 8, 225, 78, 12, "L screen", FONT_10, C.dim, ALIGN_LEFT)
   UI.footer_right = label(root, 242, 225, 70, 12, "R scroll", FONT_10, C.dim, ALIGN_LEFT)
+
+  UI.sleep_overlay = lv_obj_create(root)
+  call(lv_obj_set_pos, UI.sleep_overlay, 0, 0)
+  call(lv_obj_set_size, UI.sleep_overlay, APP.SCREEN_W, APP.SCREEN_H)
+  style_obj(UI.sleep_overlay, C.bg, 0, nil, 0)
+  set_sleep_overlay(false)
 end
 
 local function start_timers()
@@ -1085,6 +1287,7 @@ local function start_timers()
       update_ui()
       return
     end
+    maybe_dim_display()
     update_pet_view()
   end)
 end
@@ -1121,12 +1324,14 @@ local function start_webui()
   end
 
   local web = web_mod.new({
+    app_state = S,
     config = APP.config,
     config_path = APP.APP_DIR .. "/config.json",
     route_base = "/codex_buddy",
     on_update = function()
       S.shown_gif_state = nil
       S.last_error = "config updated"
+      mark_activity()
       update_ui()
       fetch_state()
     end,
@@ -1157,9 +1362,12 @@ function APP.stop()
   if UI.gif and lv_gif_set_src then
     pcall(lv_gif_set_src, UI.gif, nil)
   end
+  restore_brightness()
 end
 
 load_config()
+S.last_activity_ms = now_ms()
+S.normal_brightness = get_screen_brightness() or 80
 build_ui()
 bind_keys()
 start_webui()

@@ -56,7 +56,13 @@ http://192.168.0.23/devtools
 {
   "bridge_url": "http://电脑ip:8788",
   "character": "bufo",
-  "use_gif": true
+  "use_gif": true,
+  "sleep_enabled": true,
+  "sleep_while_running": true,
+  "sleep_after_seconds": 180,
+  "sleep_brightness": 15,
+  "running_sleep_after_seconds": 600,
+  "running_sleep_brightness": 8
 }
 ```
 
@@ -209,14 +215,14 @@ bridge 服务返回 `200` 或 `202` 时，设备端会认为提交成功并重�
 
 1. 如果旧实例还在运行，先调用 `_G.CODEX_BUDDY_APP.stop("reload")` 停止计时器和按键绑定，避免热重载后重复轮询。
 2. 初始化应用常量、颜色、UI 状态和默认配置。
-3. 调用 `load_config()` 从 `/sd/apps/codex_buddy/config.json` 读取 `bridge_url`、角色目录和 GIF 开关。
+3. 调用 `load_config()` 从 `/sd/apps/codex_buddy/config.json` 读取 `bridge_url`、角色目录、GIF 开关和休眠亮度设置。
 4. 调用 `build_ui()` 构建 LVGL 界面，包括顶部状态栏、角色区、消息区、授权区和分页信息区。
 5. 调用 `bind_keys()` 绑定左右按键：
    - 左键在普通状态切换屏幕，在授权状态提交 `once`。
    - 右键在普通状态滚动或翻页，在授权状态提交 `deny`。
 6. 调用 `start_timers()` 启动两个定时器：
    - `poll` 定时器每 `POLL_MS` 请求一次 `GET /state`。
-   - `anim` 定时器每 `ANIM_MS` 更新角色动画和离线状态。
+   - `anim` 定时器每 `ANIM_MS` 更新角色动画、离线状态和空闲亮度休眠。
 7. `fetch_state()` 请求 bridge，成功后解析 JSON 并交给 `handle_snapshot()` 更新本地状态。
 8. `choose_pet_state()` 根据在线状态、授权请求、运行任务和 bridge 返回的 `pet.state` 选择角色状态。
 9. `update_ui()` 根据当前状态刷新顶部额度、消息、分页内容、授权提示和角色动画。

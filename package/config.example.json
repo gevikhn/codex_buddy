@@ -1,5 +1,11 @@
 {
   "bridge_url": "http://192.168.0.80:8788",
   "character": "bufo",
-  "use_gif": true
+  "use_gif": true,
+  "sleep_enabled": true,
+  "sleep_while_running": true,
+  "sleep_after_seconds": 180,
+  "sleep_brightness": 15,
+  "running_sleep_after_seconds": 600,
+  "running_sleep_brightness": 8
 }
